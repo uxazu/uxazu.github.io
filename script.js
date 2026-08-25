@@ -20,6 +20,9 @@
       if (e.isIntersecting) {
         e.target.classList.add('visible');
         io.unobserve(e.target);
+        // когда вход отыгран (850ms + задержка ступени), снимаем классы —
+        // иначе их transition с delay тормозит tilt и hover-анимации
+        setTimeout(() => e.target.classList.remove('reveal', 'visible'), 1200);
       }
     }
   }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
@@ -98,24 +101,54 @@
     });
   });
 
-  /* ---------- 3D-наклон карточек ---------- */
+  /* ---------- 3D-наклон карточек и кнопок (плавный, через lerp) ---------- */
   if (!prefersReduced && matchMedia('(pointer: fine)').matches) {
     document.querySelectorAll('.tilt').forEach(card => {
+      const s = { rx: 0, ry: 0, y: 0, sc: 1, trx: 0, tyr: 0, ty: 0, tsc: 1, raf: null };
+
+      const step = () => {
+        s.rx += (s.trx - s.rx) * 0.1;
+        s.ry += (s.tyr - s.ry) * 0.1;
+        s.y  += (s.ty  - s.y ) * 0.1;
+        s.sc += (s.tsc - s.sc) * 0.18;
+        card.style.transform =
+          `perspective(900px) rotateX(${s.rx.toFixed(3)}deg) rotateY(${s.ry.toFixed(3)}deg) ` +
+          `translateY(${s.y.toFixed(2)}px) scale(${s.sc.toFixed(3)})`;
+        const settled =
+          Math.abs(s.trx - s.rx) < 0.02 &&
+          Math.abs(s.tyr - s.ry) < 0.02 &&
+          Math.abs(s.ty - s.y) < 0.02 &&
+          Math.abs(s.tsc - s.sc) < 0.002;
+        if (settled && s.trx === 0 && s.tyr === 0 && s.ty === 0 && s.tsc === 1) {
+          card.style.transform = '';
+          s.raf = null;
+        } else {
+          s.raf = requestAnimationFrame(step);
+        }
+      };
+      const kick = () => { if (!s.raf) s.raf = requestAnimationFrame(step); };
+
       card.addEventListener('pointermove', (ev) => {
         const r = card.getBoundingClientRect();
         const px = (ev.clientX - r.left) / r.width;
         const py = (ev.clientY - r.top) / r.height;
-        card.style.transition = 'box-shadow 350ms cubic-bezier(0.2,0,0,1)';
-        card.style.transform = `perspective(900px) rotateX(${(0.5 - py) * 7}deg) rotateY(${(px - 0.5) * 9}deg) translateY(-3px)`;
+        s.trx = (0.5 - py) * 7;
+        s.tyr = (px - 0.5) * 9;
+        s.ty = -3;
+        kick();
       });
+      card.addEventListener('pointerdown', () => { s.tsc = 0.955; kick(); });
+      card.addEventListener('pointerup', () => { s.tsc = 1; kick(); });
+      card.addEventListener('pointercancel', () => { s.tsc = 1; kick(); });
       card.addEventListener('pointerleave', () => {
-        card.style.transition = 'transform 600ms cubic-bezier(0.34,1.56,0.64,1)';
-        card.style.transform = '';
+        s.trx = s.tyr = s.ty = 0;
+        s.tsc = 1;
+        kick();
       });
     });
 
-    /* прожектор на карточках проектов */
-    document.querySelectorAll('.project').forEach(card => {
+    /* прожектор на карточках проектов и донатов */
+    document.querySelectorAll('.project, .support-card').forEach(card => {
       card.addEventListener('pointermove', (ev) => {
         const r = card.getBoundingClientRect();
         card.style.setProperty('--mx', `${ev.clientX - r.left}px`);
@@ -123,6 +156,104 @@
       });
     });
   }
+
+  /* ---------- Favicon: src/assets/favicon.ico, если есть ---------- */
+  const favLink = document.querySelector('link[rel="icon"]');
+  if (favLink) {
+    const probe = new Image();
+    probe.onload = () => { favLink.href = 'src/assets/favicon.ico'; };
+    probe.src = 'src/assets/favicon.ico';
+  }
+
+  /* ---------- Лента: бесконечный цикл + мягкое перетаскивание ---------- */
+  const marquee = document.querySelector('.marquee');
+  if (marquee) {
+    const track = marquee.querySelector('.marquee__track');
+    const source = track.querySelector('.marquee__group');
+    let gw = 0;
+
+    // клонируем группу, пока контент не покроет экран с запасом — шва и пустот не видно
+    const fill = () => {
+      track.querySelectorAll('.marquee__group.clone').forEach(c => c.remove());
+      gw = source.offsetWidth;
+      if (gw <= 0) return;
+      const need = Math.max(2, Math.ceil((innerWidth + gw) / gw) + 1);
+      for (let i = 1; i < need; i++) {
+        const c = source.cloneNode(true);
+        c.classList.add('clone');
+        track.appendChild(c);
+      }
+    };
+    fill();
+    addEventListener('resize', fill);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(fill);
+
+    const SPEED = 42; // px/сек — авто-ход
+    let auto = 0;          // накопленный авто-сдвиг
+    let dragTarget = 0;    // куда тянем
+    let dragCur = 0;       // где фактически (догоняет цель плавно)
+    let inertia = 0;       // инерция после отпускания
+    let down = false, startX = 0, startDrag = 0, lastX = 0, lastMoveT = 0, dragVel = 0;
+    let lastT = performance.now();
+
+    // держим смещение всегда в диапазоне (-gw, 0] — лента бесконечна
+    const wrap = (v) => gw > 0 ? (((v % gw) + gw) % gw) - gw : v;
+
+    marquee.addEventListener('pointerdown', (ev) => {
+      down = true;
+      startX = lastX = ev.clientX;
+      startDrag = dragTarget;
+      dragVel = 0;
+      inertia = 0;
+      lastMoveT = performance.now();
+      marquee.classList.add('dragging');
+      marquee.setPointerCapture(ev.pointerId);
+    });
+    marquee.addEventListener('pointermove', (ev) => {
+      if (!down) return;
+      dragTarget = startDrag + (ev.clientX - startX);
+      const now = performance.now();
+      const dt = now - lastMoveT;
+      if (dt > 0) {
+        dragVel = 0.8 * dragVel + 0.2 * ((ev.clientX - lastX) / dt);
+        lastX = ev.clientX;
+        lastMoveT = now;
+      }
+    });
+    const release = () => {
+      if (!down) return;
+      down = false;
+      inertia = dragVel * 16; // скорость в px/кадр
+      marquee.classList.remove('dragging');
+    };
+    marquee.addEventListener('pointerup', release);
+    marquee.addEventListener('pointercancel', release);
+
+    const frame = (t) => {
+      const dt = Math.min((t - lastT) / 1000, 0.05);
+      lastT = t;
+      if (!down) {
+        if (!prefersReduced) auto -= SPEED * dt; // авто-ход
+        if (inertia !== 0) {                     // выбегание после броска
+          dragTarget += inertia;
+          inertia *= 0.94;
+          if (Math.abs(inertia) < 0.05) inertia = 0;
+        }
+      }
+      dragCur += (dragTarget - dragCur) * 0.14;  // мягкое следование за курсором
+      track.style.translate = `${wrap(auto + dragCur)}px`;
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- TON-адрес: копирование по клику ---------- */
+  document.querySelectorAll('.ton-addr').forEach(el => {
+    el.addEventListener('click', () => {
+      const btn = el.parentElement.querySelector('.copy-btn');
+      if (btn) btn.click();
+    });
+  });
 
   /* ---------- Копирование ника в Telegram ---------- */
   document.querySelectorAll('.copy-btn').forEach(btn => {
